@@ -7,12 +7,14 @@ Per CONTEXT.md D-06 (Two-Pool model) + RESEARCH.md Pattern 1 + Pitfall 1:
   ships against for ``AsyncPostgresSaver``). The two pools are independent
   by design (D-06) — pool exhaustion in one doesn't poison the other.
 
-- ``AsyncPostgresSaver.from_conn_string`` returns an async context manager.
-  The lifespan must use it with **explicit** ``__aenter__`` / ``__aexit__``
-  (NOT the textbook ``async with`` block). The textbook pattern traps
-  long-running servers because the surrounding scope never exits — the
-  Medium write-up "I Built a LangGraph + FastAPI Agent... and Spent Days
-  Fighting Postgres" documents the exact failure mode.
+- ``build_checkpointer_cm`` returns an async context manager over a psycopg
+  pool with connection checks (NOT ``from_conn_string``: one connection that
+  never reconnects after a Postgres restart). The lifespan must use it with
+  **explicit** ``__aenter__`` / ``__aexit__`` (NOT the textbook
+  ``async with`` block). The textbook pattern traps long-running servers
+  because the surrounding scope never exits — the Medium write-up "I Built
+  a LangGraph + FastAPI Agent... and Spent Days Fighting Postgres"
+  documents the exact failure mode.
 
   The lifespan idiom in ``main.py`` (plan 01-04) is therefore::
 
@@ -36,9 +38,12 @@ Per CONTEXT.md D-06 (Two-Pool model) + RESEARCH.md Pattern 1 + Pitfall 1:
 
 from __future__ import annotations
 
-from contextlib import AbstractAsyncContextManager
+from collections.abc import AsyncIterator
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool
 
 from app.config.settings import settings
 
@@ -61,7 +66,30 @@ def build_checkpointer_cm() -> AbstractAsyncContextManager[AsyncPostgresSaver]:
     conn_string = settings.postgres.url.get_secret_value()
     sep = "&" if "?" in conn_string else "?"
     conn_string = f"{conn_string}{sep}options=-c%20statement_timeout%3D20000"
-    return AsyncPostgresSaver.from_conn_string(conn_string)
+    return _pooled_saver(conn_string)
+
+
+@asynccontextmanager
+async def _pooled_saver(conn_string: str) -> AsyncIterator[AsyncPostgresSaver]:
+    # Pool con check en vez de from_conn_string: este abre UNA conexión para
+    # toda la vida del proceso y no reconecta. El 13-dic-2026 Railway reinició
+    # Postgres (vuln-remediation) y cada turno del grafo falló con
+    # OperationalError hasta reiniciar el servicio. check_connection descarta
+    # la conexión muerta y abre otra antes de prestarla.
+    # kwargs = los mismos que from_conn_string (autocommit lo exige setup()).
+    pool = AsyncConnectionPool(
+        conninfo=conn_string,
+        min_size=1,
+        max_size=5,
+        kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
+        check=AsyncConnectionPool.check_connection,
+        open=False,
+    )
+    await pool.open()
+    try:
+        yield AsyncPostgresSaver(conn=pool)
+    finally:
+        await pool.close()
 
 
 __all__ = [
